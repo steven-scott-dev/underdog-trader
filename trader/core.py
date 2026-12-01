@@ -132,9 +132,17 @@ def now_et_str():
 
 
 def load_state():
+    # Daily counters reset each day; carried state survives midnight so
+    # a position bought day D that does not close day D is not
+    # forgotten (pre-fix, live_history was wiped and orphaned
+    # positions were never settled in the books).
     blank = {"date": today_et(), "bets": 0, "bounce_bets": 0, "realized": 0.0,
              "paper_positions": [], "paper_history": [],
              "live_history": [], "settled_pending": {}}
+    carried_keys = ("live_history", "paper_positions", "cooldowns",
+                    "px_hist", "pending_fill_check", "balance",
+                    "pending_credit", "unsettled_funds", "balance_total",
+                    "balance_updated")
     p = state_path()
     if p.exists():
         try:
@@ -143,6 +151,15 @@ def load_state():
                 for k, v in blank.items():
                     st.setdefault(k, v)
                 return st
+            # new day: reset only the daily counters, carry the rest
+            carried = {k: st.get(k) for k in carried_keys
+                       if st.get(k) is not None}
+            out = dict(blank)
+            out.update(carried)
+            # live_history is append-only: open AND closed entries carry
+            if "live_history" not in carried:
+                out["live_history"] = []
+            return out
         except Exception as e:
             log(f"  state load failed: {e}")
     return blank
@@ -173,30 +190,41 @@ def manage_paper_positions(client, cfg, state, actions):
             still_open.append(pos)
             continue
         bid = paper_bid(q, pos["side"])
-        closed_px, reason = None, None
+        closed_px, reason, unverified = None, None, False
         if q.get("state") and q["state"] != "MARKET_STATE_OPEN":
             closed_px = q.get("current_px") or None
             if closed_px is None:
-                # Empty book (no current price, no bid): settle from the
-                # game result instead of the bid -- an empty book makes a
-                # short read as a win (1 - 0) and a long as a total loss.
-                # Fail-soft: fall back to the bid if the result is unknown.
+                # Empty book (no current price, no bid): there is no
+                # market price to exit at. Paper P&L is simulated, but
+                # an ESPN-derived number is fake evidence about the
+                # strategy, so close unverified with no P&L instead of
+                # inventing a win or a loss.
                 book_live = (q.get("long_ask", 0) > 0
                              or q.get("long_bid", 0) > 0)
                 if not book_live:
-                    closed_px = settle_from_result(cfg, pos["market"],
-                                                   pos.get("team"),
-                                                   pos["side"])
-                if closed_px is None:
+                    reason, unverified = "settled_unverified", True
+                else:
                     closed_px = bid
-            reason = "settled"
+            if not unverified:
+                reason = "settled"
         elif bid >= pos["tp"]:
             closed_px, reason = pos["tp"], "take-profit"
         elif bid <= pos["sl"]:
             closed_px, reason = bid, "stop-loss"
-        if closed_px is None:
+        if closed_px is None and not unverified:
             pos["last_bid"] = round(bid, 4)
             still_open.append(pos)
+            continue
+        if unverified:
+            # No market price existed to exit at: close the slot with
+            # no P&L. Understating paper P&L is acceptable; inventing
+            # a win from a game result is what misled the Nov 22 read.
+            state["paper_history"].append({**pos, "closed": now_et_str(),
+                                          "exit": None, "pnl": None,
+                                          "reason": reason})
+            actions.append({"type": "paper_close", "team": pos["team"],
+                            "reason": reason, "pnl": None})
+            log(f"  PAPER CLOSE {pos['team']} ({reason}) no pnl recorded")
             continue
         pnl = round((closed_px - pos["entry"]) * pos["qty"], 4)
         state["realized"] = round(state["realized"] + pnl, 4)
@@ -355,111 +383,11 @@ def espn_tennis_games(sport_key, rules, dates=None):
     return games
 
 
-# ---------------------------------------------------------------- game-result settlement lookup
-
-def _norm_name(s):
-    return " ".join((s or "").lower().split())
-
-
-def _slug_parts(slug):
-    """(sport_key, yyyymmdd, matchup fragments) for an aec- market slug,
-    or None if it does not parse. Slugs look like
-    aec-nhl-edm-stl-2026-11-22 (team abbrs) or
-    aec-wta-leygor-rebmas-2026-11-22 (first3+last3 name fragments)."""
-    parts = (slug or "").split("-")
-    if len(parts) < 6 or parts[0] != "aec":
-        return None
-    try:
-        y, m, d = (int(x) for x in parts[-3:])
-    except ValueError:
-        return None
-    return parts[1], f"{y:04d}{m:02d}{d:02d}", parts[2:-3]
-
-
-def _game_matches_slug(g, frags, tennis):
-    """Do the two competitors of game g match the slug's matchup fragments?
-    Used to disambiguate when a player/team appears in more than one
-    completed game on the same day."""
-    sides = [g.get("away") or {}, g.get("home") or {}]
-    if tennis:
-        def frag_ok(frag, name):
-            words = (name or "").split()
-            if len(frag) != 6 or len(words) < 2:
-                return False
-            return (_norm_name(words[0]).startswith(frag[:3])
-                    and _norm_name(words[-1]).startswith(frag[3:]))
-        return all(any(frag_ok(f, t.get("name", "")) for t in sides)
-                   for f in frags)
-    abbrs = {_norm_name(t.get("abbr")) for t in sides}
-    return abbrs == {_norm_name(f) for f in frags}
-
-
-def espn_game_won(sport_key, rules, yyyymmdd, team_desc, slug=None):
-    """Did the team/player named team_desc win its game on yyyymmdd?
-    Returns True (won), False (lost), or None (unknown: not found, not
-    final, tied, or ambiguous). Never raises."""
-    try:
-        games = (espn_tennis_games(sport_key, rules, dates=yyyymmdd)
-                 if rules.get("tennis")
-                 else espn_games(sport_key, rules, dates=yyyymmdd))
-    except Exception as e:
-        log(f"  result lookup failed ({sport_key} {yyyymmdd}): {e}")
-        return None
-    want = _norm_name(team_desc)
-    if not want:
-        return None
-    parsed = _slug_parts(slug) if slug else None
-    frags = parsed[2] if parsed else None
-    tennis = bool(rules.get("tennis"))
-    cands = []
-    for g in games:
-        if not g.get("over"):
-            continue
-        for key in ("away", "home"):
-            t = g.get(key) or {}
-            names = {_norm_name(t.get("name")), _norm_name(t.get("short")),
-                     _norm_name(t.get("abbr"))}
-            if want not in names:
-                continue
-            other = g.get("home" if key == "away" else "away") or {}
-            if t.get("score") == other.get("score"):
-                continue  # draw: cannot determine the winner
-            cands.append((g, t.get("score", 0) > other.get("score", 0)))
-    if len(cands) == 1:
-        return cands[0][1]
-    if len(cands) > 1 and frags and len(frags) == 2:
-        narrowed = [c for c in cands if _game_matches_slug(c[0], frags, tennis)]
-        if len(narrowed) == 1:
-            return narrowed[0][1]
-    return None
-
-
-def espn_game_won_from_slug(cfg, slug, team_desc):
-    """Resolve a settled market from the game result. Returns True (the
-    named team/player won), False (lost), or None (unknown). Never raises."""
-    if not team_desc:
-        return None
-    parsed = _slug_parts(slug)
-    if not parsed:
-        return None
-    sport, yyyymmdd, _frags = parsed
-    rules = (cfg.get("sports") or {}).get(sport)
-    if not rules:
-        return None
-    return espn_game_won(sport, rules, yyyymmdd, team_desc, slug=slug)
-
-
-def settle_from_result(cfg, slug, team_desc, side):
-    """Exit price for a resolved market with an empty book, from the game
-    result. The bot's side wins when it backed the winner (long) or
-    opposed the loser (short): 0.99 if won, 0.01 if lost, None if the
-    result is unknown. Never raises."""
-    won_team = espn_game_won_from_slug(cfg, slug, team_desc)
-    if won_team is None or side not in ("long", "short"):
-        return None
-    won = won_team if side == "long" else not won_team
-    return 0.99 if won else 0.01
-
+# NOTE: the ESPN game-result settlement path was deleted here
+# (2026-11-30 honesty fix). ESPN remains the trigger source for
+# finding live games, but a game result must NEVER supply a P&L
+# number: settlement P&L is booked only from a Polymarket-side
+# confirmation (settlement endpoint / live bid), or not at all.
 
 def is_trigger(game, rules):
     """Close + late?"""
@@ -575,9 +503,17 @@ def get_positions(client):
 
 
 def get_balance(client):
-    """Account cash balance (USD) via the account API, or None if it
-    cannot be read. Informational only -- a failed read never blocks
-    the pass; the last known value stays in state."""
+    """Account balances (USD) via the account API, or None if they
+    cannot be read. Returns a dict:
+      current -- cash on hand (currentBalance)
+      pending_credit -- settled winnings not yet credited to cash
+      unsettled -- funds in markets that have not resolved yet
+      total -- current + pending_credit: the money that is, or soon
+        will be, available to trade. Unsettled funds are at risk in
+        open markets, so they are tracked separately and NOT counted
+        in total.
+    Informational only -- a failed read never blocks the pass; the
+    last known values stay in state."""
     try:
         resp = client.account.balances()
     except Exception as e:
@@ -586,9 +522,20 @@ def get_balance(client):
     for b in resp.get("balances") or []:
         if (b.get("currency") or "").upper() in ("USD", "USDC"):
             try:
-                return round(float(b.get("currentBalance")), 4)
+                raw_current = b.get("currentBalance")
+                if raw_current is None:
+                    return None
+                current = round(float(raw_current), 4)
+                pending = round(float(b.get("pendingCredit") or 0), 4)
+                unsettled = round(float(b.get("unsettledFunds") or 0), 4)
             except (TypeError, ValueError):
                 return None
+            return {
+                "current": current,
+                "pending_credit": pending,
+                "unsettled": unsettled,
+                "total": round(current + pending, 4),
+            }
     return None
 
 
@@ -683,6 +630,137 @@ def place_buy(client, cfg, market_slug, side, ask, errors=None):
         return None
     log(f"  LIVE BUY {qty} @ {ask:.4f} ({side}) id={order.get('id')}")
     return {"id": order.get("id"), "qty": qty, "price": ask}
+
+
+def cancel_buy_order(client, market_slug, order_id):
+    """Cancel a resting buy order so it cannot fill later unseen.
+    Best-effort: try the single-order cancel, fall back to cancel-all
+    for the market. Never raises."""
+    try:
+        client.orders.cancel(order_id, {"marketSlug": market_slug})
+        return True
+    except Exception as e:
+        log(f"  cancel order {order_id} failed ({e}); trying cancel-all")
+    try:
+        client.orders.cancel_all({"marketSlug": market_slug})
+        return True
+    except Exception as e:
+        log(f"  cancel-all for {market_slug} failed: {e}")
+        return False
+
+
+def verify_buy_fill(client, market_slug, order_id, qty, polls=4,
+                    interval_s=10):
+    """Poll an order until its fill state is known. Returns a dict:
+      status -- "filled" | "partial" | "unfilled" | "error"
+      price  -- fill price from avgPx (filled / partial only)
+      qty    -- filled quantity (filled / partial only)
+    A GTC limit at the ask usually fills at once or not at all, so a
+    few polls over ~40s is enough; the pass never spins for minutes.
+    Fail closed: on any API error the status is "error" and the caller
+    must NOT record an open position."""
+    last = None
+    for attempt in range(polls):
+        try:
+            resp = client.orders.retrieve(order_id)
+            order = (resp or {}).get("order", {}) if isinstance(resp, dict) else {}
+        except Exception as e:
+            log(f"  buy fill check failed for {order_id}: {e}")
+            return {"status": "error", "order_id": order_id}
+        st = order.get("state")
+        leaves = order.get("leavesQuantity")
+        filled_qty = None
+        try:
+            if order.get("cumQuantity") is not None:
+                filled_qty = float(order.get("cumQuantity"))
+            elif order.get("quantity") is not None and leaves is not None:
+                filled_qty = float(order.get("quantity")) - float(leaves)
+        except (TypeError, ValueError):
+            filled_qty = None
+        avg = order.get("avgPx") or {}
+        try:
+            fill_px = float(avg.get("value") or 0) or None
+        except (TypeError, ValueError):
+            fill_px = None
+        if st == "ORDER_STATE_FILLED" or (
+                st == "ORDER_STATE_PARTIALLY_FILLED" and not leaves):
+            return {"status": "filled", "order_id": order_id,
+                    "price": fill_px, "qty": filled_qty or qty}
+        if st == "ORDER_STATE_PARTIALLY_FILLED" and leaves:
+            # Partial fill with quantity still resting: record only
+            # what filled, cancel the remainder.
+            cancel_buy_order(client, market_slug, order_id)
+            return {"status": "partial", "order_id": order_id,
+                    "price": fill_px, "qty": filled_qty or qty}
+        if st in ("ORDER_STATE_NEW", "ORDER_STATE_PENDING_NEW"):
+            last = st
+            if attempt + 1 < polls:
+                time.sleep(interval_s)
+            continue
+        # Cancelled / rejected / anything else: not filled.
+        return {"status": "unfilled", "order_id": order_id}
+    # Still NEW after all polls: treat as unfilled and cancel the
+    # resting order so it cannot fill later unseen.
+    log(f"  buy order {order_id} still {last} after {polls} polls; cancelling")
+    cancel_buy_order(client, market_slug, order_id)
+    return {"status": "unfilled", "order_id": order_id}
+
+
+def resolve_pending_fills(client, cfg, state, actions):
+    """Resolve buy orders whose fill check failed on an earlier pass.
+    Filled -> open the position (and rest a TP for main mode);
+    unfilled -> record it and move on; still failing -> keep pending
+    for the next pass."""
+    pending = state.get("pending_fill_check") or {}
+    if not pending:
+        return
+    for slug, ctx in list(pending.items()):
+        if not isinstance(ctx, dict):
+            pending.pop(slug, None)
+            continue
+        order_id = ctx.get("order_id")
+        if not order_id:
+            pending.pop(slug, None)
+            continue
+        fill = verify_buy_fill(client, slug, order_id,
+                               ctx.get("qty") or 0, polls=1, interval_s=0)
+        if fill["status"] == "error":
+            log(f"  fill check still failing for {slug}; keeping pending")
+            continue
+        pending.pop(slug, None)
+        if fill["status"] == "unfilled":
+            log(f"  UNFILLED {slug} order {order_id} (resolved late); "
+                "no position recorded")
+            state["live_history"].append({
+                "market": slug, "unfilled": now_et_str(),
+                "order_id": order_id, "side": ctx.get("side"),
+                "team": ctx.get("team"), "mode": ctx.get("mode")})
+            continue
+        entry_px = fill.get("price") or ctx.get("ask")
+        fill_qty = fill.get("qty") or ctx.get("qty")
+        if entry_px is None or fill_qty is None:
+            continue
+        mode = ctx.get("mode") or "main"
+        state["live_history"].append({
+            "market": slug, "opened": now_et_str(),
+            "side": ctx.get("side"), "team": ctx.get("team"),
+            "entry": entry_px, "qty": fill_qty, "mode": mode,
+            "buy_order_id": order_id, "fill_status": "filled"})
+        state["bets"] += 1
+        if mode == "bounce":
+            state["bounce_bets"] = state.get("bounce_bets", 0) + 1
+        actions.append({"type": "buy", "market": slug, "side": ctx.get("side"),
+                        "team": ctx.get("team"), "qty": fill_qty,
+                        "stake": round(entry_px * fill_qty, 4),
+                        "mode": mode, "resolved_late": True})
+        log(f"  LATE FILL {slug}: {fill_qty} @ {entry_px:.4f} "
+            "(buy recorded on a later pass)")
+        if mode == "main":
+            try:
+                ensure_take_profit(client, cfg, slug, ctx.get("side"),
+                                   entry_px, fill_qty, state)
+            except Exception as e:
+                log(f"  TP placement failed: {e} (will retry next run)")
 
 
 def tp_target_for(cfg, entry):
@@ -786,9 +864,12 @@ def check_tp_fills(client, cfg, state, actions):
 def live_is_open(state, slug):
     """True if the bot's latest live_history entry for this market is an
     open buy, False if it is a close, None if the bot has no record of it
-    today (e.g. bought on a previous day -- manage normally)."""
+    (e.g. bought on a previous day -- manage normally). An "unfilled"
+    record is not a position, so it is skipped while scanning."""
     for h in reversed(state.get("live_history", [])):
         if h.get("market") == slug:
+            if "unfilled" in h:
+                continue
             return "opened" in h
     return None
 
@@ -846,9 +927,22 @@ def run_pass():
                 continue
             side = resolve_side(client, slug, pos)
             entry = pos["avg_px"]
-            # stop-loss on market value vs entry cost
+            # stop-loss on market value vs entry cost. The sale is
+            # attempted FIRST: P&L is booked only after the close
+            # succeeds, so a failed close never books a loss for a
+            # position that is still held.
             if pos["cash_value"] and pos["cash_value"] < pos["qty"] * entry * cfg["stop_loss_mult"]:
                 pnl = round(pos["cash_value"] - pos["qty"] * entry, 4)
+                try:
+                    client.orders.close_position({"marketSlug": slug})
+                except Exception as e:
+                    log(f"  STOP-LOSS close failed for {slug} ({e}); "
+                        "cancelling open orders, keeping position open")
+                    try:
+                        client.orders.cancel_all({"marketSlug": slug})
+                    except Exception as e2:
+                        log(f"  cancel failed: {e2}")
+                    continue
                 state["realized"] = round(state["realized"] + pnl, 4)
                 state["live_history"].append({"market": slug,
                                               "closed": now_et_str(),
@@ -857,14 +951,6 @@ def run_pass():
                 log(f"  STOP-LOSS closing {slug} (pnl {pnl:+.4f})")
                 cds = state.setdefault("cooldowns", {})
                 cds[slug] = time.time() + cfg["reentry_cooldown_min"] * 60
-                try:
-                    client.orders.close_position({"marketSlug": slug})
-                except Exception as e:
-                    log(f"  close failed ({e}); cancelling open orders")
-                    try:
-                        client.orders.cancel_all({"marketSlug": slug})
-                    except Exception as e2:
-                        log(f"  cancel failed: {e2}")
                 continue
             # make sure a take-profit is resting (main only -- bounce rides
             # to settlement and exits only on the stop-loss, so no TP order)
@@ -880,6 +966,8 @@ def run_pass():
     # below can mis-record it as a settlement (Ducks, Nov 24).
     if not paper:
         check_tp_fills(client, cfg, state, actions)
+        # buy fills left pending by an earlier failed check
+        resolve_pending_fills(client, cfg, state, actions)
 
     # reserve: worst-case additional loss if every open position exits
     # at its stop. The loss cap is checked against realized MINUS this
@@ -909,12 +997,14 @@ def run_pass():
         can_bet = False
 
     # 2) scan games for new entries
-    # Live buys the bot itself recorded today, still open (no close entry):
+    # Live buys the bot itself recorded, still open (no close entry):
     # the portfolio read is flaky -- positions come back empty for hours --
     # so the bot's own history is the reliable "already holding" source.
-    # A stop-lossed market leaves this set (its close entry removes it),
-    # so re-entry after the cooldown still works. A TP-filled market stays
-    # blocked for the day: the win is banked, no re-stack on the same game.
+    # History now carries across days, so a position bought yesterday
+    # still counts as held here. A stop-lossed market leaves this set
+    # (its close entry removes it), so re-entry after the cooldown
+    # still works. A TP-filled market stays blocked for the day: the win
+    # is banked, no re-stack on the same game.
     # This set also feeds the 5-open cap below (len(held_slugs)).
     closed_live = {h["market"] for h in state.get("live_history", [])
                    if "closed" in h}
@@ -923,17 +1013,20 @@ def run_pass():
     if not paper:
         # A live position that settled never gets a close entry (the bot
         # only records stop-losses), so it would clog the 5-open cap and
-        # the re-buy guard for the rest of the day. Check each held
-        # market: if it resolved, record the settlement and free the slot.
-        # An empty post-resolution book has no trustworthy price, so the
-        # settlement is taken from the game result instead; if the result
-        # is not known yet (ESPN lag / fetch failure) the slot is held
-        # for up to 2h and retried, then freed unrecorded.
+        # the re-buy guard. Check each held market: if it resolved,
+        # record the settlement and free the slot. Settlement P&L is
+        # booked ONLY from a Polymarket-side source -- the live bid
+        # while the book is still up, or the market's own settlement
+        # price. A game result is never a P&L number: when the payout
+        # cannot be confirmed, the slot is freed as settled_unverified
+        # with pnl None. Understating P&L is acceptable; overstating
+        # it is what produced $20.13 of phantom wins in Nov 2026.
         opened_by_market = {}
         for h in state.get("live_history", []):
             if "opened" in h:
                 opened_by_market[h["market"]] = h
         still_open = set()
+        resolved_flags = {}
         for slug in open_bought:
             try:
                 q = quotes(client, slug)
@@ -941,14 +1034,57 @@ def run_pass():
                 log(f"  {slug}: quote error ({e}), keeping held")
                 still_open.add(slug)
                 continue
-            if not q.get("state") or q["state"] == "MARKET_STATE_OPEN":
+            resolved_flags[slug] = bool(q.get("state")
+                                        and q["state"] != "MARKET_STATE_OPEN")
+            if not resolved_flags[slug]:
                 still_open.add(slug)
                 continue
             entry_h = opened_by_market.get(slug, {})
             side, entry, qty = (entry_h.get("side"), entry_h.get("entry"),
                                 entry_h.get("qty"))
+            if side is None or entry is None or qty is None:
+                log(f"  {slug} resolved; freeing slot, no pnl recorded")
+                continue
+            # The buy must be a confirmed fill. Legacy entries from
+            # before fill verification carry no buy_order_id: they can
+            # never be confirmed, so they close unverified, never with
+            # a number.
+            if entry_h.get("fill_status") != "filled":
+                buy_id = entry_h.get("buy_order_id")
+                if not buy_id:
+                    state["live_history"].append({
+                        "market": slug, "closed": now_et_str(),
+                        "pnl": None, "reason": "settled_unverified"})
+                    actions.append({"type": "settled", "market": slug,
+                                    "pnl": None,
+                                    "reason": "settled_unverified"})
+                    log(f"  {slug} resolved; buy fill never verified, "
+                        "freeing slot, no pnl recorded")
+                    continue
+                fill = verify_buy_fill(client, slug, buy_id, qty,
+                                       polls=1, interval_s=0)
+                if fill["status"] != "filled":
+                    cancel_buy_order(client, slug, buy_id)
+                    state["live_history"].append({
+                        "market": slug, "closed": now_et_str(),
+                        "pnl": None, "reason": "unfilled"})
+                    log(f"  {slug} resolved; buy never filled, "
+                        "freeing slot, no pnl recorded")
+                    continue
             book_live = q.get("long_ask", 0) > 0 or q.get("long_bid", 0) > 0
-            if book_live and side and entry is not None and qty is not None:
+            if book_live:
+                # Only book the bid exit if the position is still in
+                # the real portfolio: a position that already left it
+                # (TP filled and banked, or stop-lossed) must not be
+                # settled a second time. If it is absent, hold the
+                # slot -- the portfolio read is flaky, and a later
+                # pass (or the reconciliation step for carried
+                # positions) resolves it.
+                if slug not in positions:
+                    log(f"  {slug} resolved; not in portfolio read, "
+                        "holding slot")
+                    still_open.add(slug)
+                    continue
                 exit_px = min(1.0, max(0.0, paper_bid(q, side)))
                 pnl = round((exit_px - entry) * qty, 4)
                 state["realized"] = round(state["realized"] + pnl, 4)
@@ -957,39 +1093,75 @@ def run_pass():
                                               "pnl": pnl, "reason": "settled"})
                 actions.append({"type": "settled", "market": slug, "pnl": pnl})
                 log(f"  SETTLED {slug} exit {exit_px:.4f} pnl {pnl:+.4f}")
-            elif side and entry is not None and qty is not None:
-                exit_px = settle_from_result(cfg, slug, entry_h.get("team"),
-                                             side)
-                if exit_px is not None:
+            else:
+                # Empty book: confirm the payout from Polymarket's own
+                # settlement price (the long side's settlement value:
+                # 1.0 if long won, 0.0 if it lost). Only an exact binary
+                # value is trusted; anything else, or any failure,
+                # closes unverified with no P&L. NOTE: this reading of
+                # the settlement field comes from the client library's
+                # types, not a live resolved market -- confirm it
+                # against one real settlement before trusting a booked
+                # number from this path.
+                exit_px = None
+                try:
+                    stl = client.markets.settlement(slug)
+                    raw = (stl or {}).get("settlement")
+                    if raw in (0, 0.0, 1, 1.0):
+                        s = float(raw)
+                        exit_px = s if side == "long" else 1.0 - s
+                except Exception as e:
+                    log(f"  {slug} settlement read failed ({e})")
+                if exit_px is None:
+                    state["live_history"].append({
+                        "market": slug, "closed": now_et_str(),
+                        "pnl": None, "reason": "settled_unverified"})
+                    actions.append({"type": "settled", "market": slug,
+                                    "pnl": None,
+                                    "reason": "settled_unverified"})
+                    bal = get_balance(client)
+                    log(f"  {slug} resolved, book empty; payout "
+                        "unconfirmed, freeing slot, no pnl recorded"
+                        + (f" (balance now: {bal})" if bal else ""))
+                else:
                     pnl = round((exit_px - entry) * qty, 4)
                     state["realized"] = round(state["realized"] + pnl, 4)
-                    state["live_history"].append({"market": slug,
-                                                  "closed": now_et_str(),
-                                                  "pnl": pnl,
-                                                  "reason": "settled"})
+                    state["live_history"].append({
+                        "market": slug, "closed": now_et_str(),
+                        "pnl": pnl, "reason": "settled"})
                     actions.append({"type": "settled", "market": slug,
                                     "pnl": pnl})
-                    state.setdefault("settled_pending", {}).pop(slug, None)
-                    log(f"  SETTLED {slug} via game result exit {exit_px:.2f} "
-                        f"pnl {pnl:+.4f}")
-                else:
-                    pending = state.setdefault("settled_pending", {})
-                    first = pending.get(slug)
-                    if first is None:
-                        pending[slug] = time.time()
-                        still_open.add(slug)
-                        log(f"  {slug} resolved, book empty; result unknown, "
-                            "retrying next pass")
-                    elif time.time() - first > 7200:
-                        pending.pop(slug, None)
-                        log(f"  {slug} resolved, book empty; result still "
-                            "unknown after 2h, freeing slot, no pnl recorded")
-                    else:
-                        still_open.add(slug)
-                        log(f"  {slug} resolved, book empty; result unknown, "
-                            "retrying next pass")
-            else:
-                log(f"  {slug} resolved, book empty; freeing slot, no pnl recorded")
+                    log(f"  SETTLED {slug} via Polymarket settlement "
+                        f"exit {exit_px:.2f} pnl {pnl:+.4f}")
+        # Reconcile carried positions against the real portfolio: an
+        # open entry from a previous day, for a market that has
+        # resolved, whose slug is absent from the portfolio and has no
+        # open order (no resting buy, no resting TP) is stale -- mark
+        # it orphaned_reconciled with pnl None instead of letting it
+        # clog the 5-open cap forever. Same-day entries are never
+        # reconciled, and neither are entries for markets that have
+        # not resolved: the portfolio read is flaky, and a live
+        # position may simply be mid-fill or mid-read.
+        for slug in list(still_open):
+            if not resolved_flags.get(slug):
+                continue
+            entry_h = opened_by_market.get(slug, {})
+            opened = (entry_h.get("opened") or "")[:10]
+            if not opened or opened == today_et():
+                continue
+            if slug in positions:
+                continue
+            open_order = has_open_order(client, slug)
+            if open_order is not False:
+                continue
+            state["live_history"].append({
+                "market": slug, "closed": now_et_str(),
+                "pnl": None, "reason": "orphaned_reconciled"})
+            actions.append({"type": "settled", "market": slug,
+                            "pnl": None, "reason": "orphaned_reconciled"})
+            log(f"  {slug}: carried position absent from portfolio "
+                "with no open orders; marking orphaned_reconciled")
+            still_open.discard(slug)
         open_bought = still_open
     held_slugs = (set(positions)
                   | {p["market"] for p in state["paper_positions"]}
@@ -1110,22 +1282,55 @@ def run_pass():
                 buy = place_buy(client, bcfg, meta["market_slug"], dog, ask,
                                 errors)
                 if buy:
+                    # The order existing is not a fill: verify it before
+                    # recording any open position. Unfilled -> no open
+                    # entry, no bet counted. Failed check -> fail closed
+                    # and leave it pending for the next pass.
+                    fill = verify_buy_fill(client, meta["market_slug"],
+                                           buy["id"], buy["qty"])
+                    if fill["status"] == "error":
+                        state.setdefault("pending_fill_check", {})[
+                            meta["market_slug"]] = {
+                                "order_id": buy["id"], "side": dog,
+                                "team": desc, "mode": mode,
+                                "ask": ask, "qty": buy["qty"]}
+                        log(f"  fill check failed for {meta['market_slug']}; "
+                            "skipping buy this pass")
+                        continue
+                    if fill["status"] == "unfilled":
+                        log(f"  UNFILLED {meta['market_slug']} "
+                            f"order {buy['id']}; no position recorded")
+                        state["live_history"].append({
+                            "market": meta["market_slug"],
+                            "unfilled": now_et_str(),
+                            "order_id": buy["id"], "side": dog,
+                            "team": desc, "mode": mode})
+                        continue
+                    # filled or partial: only the filled quantity is
+                    # held, at the fill price (not the requested ask).
+                    entry_px = fill.get("price") or buy["price"]
+                    fill_qty = fill.get("qty") or buy["qty"]
+                    if fill["status"] == "partial":
+                        log(f"  PARTIAL FILL {meta['market_slug']}: "
+                            f"{fill_qty} @ {entry_px:.4f} "
+                            f"(of {buy['qty']} requested)")
                     held_slugs.add(meta["market_slug"])
-                    open_reserves.append(buy["qty"] * buy["price"]
+                    open_reserves.append(fill_qty * entry_px
                                          * (1 - bcfg["stop_loss_mult"]))
                     state["bets"] += 1
                     if mode == "bounce":
                         state["bounce_bets"] = state.get("bounce_bets", 0) + 1
                     state["live_history"].append({
                         "market": meta["market_slug"], "opened": now_et_str(),
-                        "side": dog, "team": desc, "entry": buy["price"],
-                        "qty": buy["qty"], "mode": mode})
+                        "side": dog, "team": desc, "entry": entry_px,
+                        "qty": fill_qty, "mode": mode,
+                        "buy_order_id": buy["id"], "fill_status": "filled"})
                     # bounce rides to settlement: no take-profit order, the
                     # stop-loss (0.4x, managed in the pass) is the only exit
                     if mode == "main":
                         try:
                             ensure_take_profit(client, bcfg, meta["market_slug"],
-                                               dog, buy["price"], buy["qty"],
+                                               dog, entry_px, fill_qty,
                                                state)
                         except Exception as e:
                             log(f"  TP placement failed: {e} (will retry next run)")
@@ -1133,12 +1338,22 @@ def run_pass():
                         log("  bounce rides: no take-profit placed (stop-loss only)")
 
     # account balance (live only): informational, never blocks the pass;
-    # a failed read keeps the last known value and its timestamp
+    # a failed read keeps the last known values and their timestamp.
+    # balance stays cash-on-hand so the $8 floor watch keeps its
+    # meaning; pending/unsettled/total are stored alongside so the
+    # true account value is visible instead of just the cash.
     if not paper:
         fresh = get_balance(client)
         if fresh is not None:
-            state["balance"] = fresh
+            state["balance"] = fresh["current"]
+            state["pending_credit"] = fresh["pending_credit"]
+            state["unsettled_funds"] = fresh["unsettled"]
+            state["balance_total"] = fresh["total"]
             state["balance_updated"] = now_et_str()
+            log(f"  balance ${fresh['current']:.2f} cash + "
+                f"${fresh['pending_credit']:.2f} pending + "
+                f"${fresh['unsettled']:.2f} unsettled = "
+                f"${fresh['total']:.2f} total")
     dt = round(time.time() - t0, 1)
     log(f"pass done in {dt}s, {len(actions)} action(s)")
     save_state(state)
@@ -1146,6 +1361,9 @@ def run_pass():
             "duration_s": dt, "actions": actions, "errors": errors,
             "log": _log_lines,
             "balance": state.get("balance"),
+            "pending_credit": state.get("pending_credit"),
+            "unsettled_funds": state.get("unsettled_funds"),
+            "balance_total": state.get("balance_total"),
             "balance_updated": state.get("balance_updated"),
             "paper_positions": state["paper_positions"],
             "paper_history": state["paper_history"][-10:],

@@ -54,8 +54,14 @@ def build_status_md(res):
         if not hist:
             a("- _none yet_")
         for h in reversed(hist[-8:]):
-            a(f"- {h.get('closed', '')}: {h['team']} [{h.get('mode', 'main')}] — {h['reason']} "
-              f"@ {h['exit']:.4f} → {h['pnl']:+.4f}")
+            # settled_unverified closes carry pnl/exit None: no number
+            # was ever confirmed, so show that instead of crashing.
+            if h.get("pnl") is None:
+                a(f"- {h.get('closed', '')}: {h['team']} [{h.get('mode', 'main')}] — {h['reason']} "
+                  f"(no pnl recorded)")
+            else:
+                a(f"- {h.get('closed', '')}: {h['team']} [{h.get('mode', 'main')}] — {h['reason']} "
+                  f"@ {h['exit']:.4f} → {h['pnl']:+.4f}")
     else:
         a("## Live positions")
         lp = res.get("live_positions") or {}
@@ -104,6 +110,9 @@ def main():
         "actions": res.get("actions"),
         "errors": res.get("errors") or [],
         "balance": res.get("balance"),
+        "pending_credit": res.get("pending_credit"),
+        "unsettled_funds": res.get("unsettled_funds"),
+        "balance_total": res.get("balance_total"),
         "balance_updated": res.get("balance_updated"),
     }, indent=1, default=str))
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
