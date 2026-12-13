@@ -45,6 +45,7 @@ DEFAULT_CONFIG = {
     "waterfall_drop_mult": 0.5,   # skip buy if ask < this × max ask seen recently
     "waterfall_window_sec": 900,  # lookback window for the waterfall check
     "min_bid_ask_ratio": 0.7,     # skip buy if exit bid < this × ask (wide spread = starts underwater)
+    "fee_coefficient": 0.11,     # Polymarket US taker fee: coeff × p × (1-p) per share
     "max_open_positions": 5,      # safety rail: bounds unrealized exposure
     "max_bets_per_day_total": 100,  # bug-breaker backstop only, not a target
     "bounce": {               # second mode: early + extreme, smaller stake
@@ -172,12 +173,42 @@ def save_state(st):
         log(f"  state save failed: {e}")
 
 
+def taker_fee(price, qty, cfg):
+    """Polymarket US taker fee for a paper trade: coeff × p × (1-p)
+    per share. Paper P&L must be net of this or it overstates the
+    strategy by ~9% of stake at underdog prices."""
+    coeff = cfg.get("fee_coefficient", 0.11)
+    p = min(1.0, max(0.0, price))
+    return round(coeff * p * (1.0 - p) * qty, 4)
+
+
 def paper_bid(q, side):
-    """Current exit price of the side we hold (paper)."""
+    """Current exit price of the side we hold (paper), or None when
+    there is no usable quote. An empty/one-sided book reads 0 on the
+    missing side; that must mean "no quote", never a price. Pre-fix,
+    short bid = 1 - long_ask read 1.0 on an empty book and printed
+    fake 0.99 take-profits (Dec 2026 CLV analysis, bug 2)."""
     if side == "long":
-        return q["long_bid"]
+        bid = q.get("long_bid") or 0
+        return bid if 0 < bid < 1 else None
     # short side ~= 1 - long ask (binary market)
-    return max(0.0, 1.0 - q["long_ask"])
+    ask = q.get("long_ask") or 0
+    if not (0 < ask < 1):
+        return None
+    return 1.0 - ask
+
+
+def side_settlement_px(q, side):
+    """Settlement/exit value of the side we hold, from bbo currentPx.
+    currentPx is the LONG side's price; crediting it to a short
+    position inverts wins and losses (Dec 2026 CLV analysis, bug 1:
+    20 of 24 short settled trades recorded as ~0.99 wins for teams
+    that lost). Returns None when currentPx is absent."""
+    px = q.get("current_px")
+    if px is None:
+        return None
+    px = min(1.0, max(0.0, px))
+    return px if side == "long" else 1.0 - px
 
 
 def manage_paper_positions(client, cfg, state, actions):
@@ -192,21 +223,27 @@ def manage_paper_positions(client, cfg, state, actions):
         bid = paper_bid(q, pos["side"])
         closed_px, reason, unverified = None, None, False
         if q.get("state") and q["state"] != "MARKET_STATE_OPEN":
-            closed_px = q.get("current_px") or None
+            # currentPx is the long side's price: convert to the side
+            # held before booking anything (bug 1 fix).
+            closed_px = side_settlement_px(q, pos["side"])
             if closed_px is None:
-                # Empty book (no current price, no bid): there is no
-                # market price to exit at. Paper P&L is simulated, but
-                # an ESPN-derived number is fake evidence about the
-                # strategy, so close unverified with no P&L instead of
-                # inventing a win or a loss.
-                book_live = (q.get("long_ask", 0) > 0
-                             or q.get("long_bid", 0) > 0)
-                if not book_live:
+                # No current price: fall back to the held side's bid
+                # only if a real two-sided quote exists. Empty book
+                # (no current price, no bid) means there is no market
+                # price to exit at; close unverified with no P&L
+                # instead of inventing a win or a loss.
+                if bid is None:
                     reason, unverified = "settled_unverified", True
                 else:
                     closed_px = bid
             if not unverified:
                 reason = "settled"
+        elif bid is None:
+            # Open market but empty/one-sided book: no quote, so no
+            # take-profit or stop-loss may trigger. Hold (fail closed).
+            log(f"  paper {pos['team']}: no usable quote, holding")
+            still_open.append(pos)
+            continue
         elif bid >= pos["tp"]:
             closed_px, reason = pos["tp"], "take-profit"
         elif bid <= pos["sl"]:
@@ -226,10 +263,16 @@ def manage_paper_positions(client, cfg, state, actions):
                             "reason": reason, "pnl": None})
             log(f"  PAPER CLOSE {pos['team']} ({reason}) no pnl recorded")
             continue
-        pnl = round((closed_px - pos["entry"]) * pos["qty"], 4)
+        gross = round((closed_px - pos["entry"]) * pos["qty"], 4)
+        entry_fee = pos.get("entry_fee") or 0.0
+        exit_fee = taker_fee(closed_px, pos["qty"], cfg)
+        pnl = round(gross - entry_fee - exit_fee, 4)
         state["realized"] = round(state["realized"] + pnl, 4)
         state["paper_history"].append({**pos, "closed": now_et_str(),
                                       "exit": round(closed_px, 4),
+                                      "gross_pnl": gross,
+                                      "entry_fee": entry_fee,
+                                      "exit_fee": exit_fee,
                                       "pnl": pnl, "reason": reason})
         if reason == "stop-loss":
             cds = state.setdefault("cooldowns", {})
@@ -461,12 +504,20 @@ def quotes(client, market_slug):
             return float((d.get(k) or {}).get("value") or 0)
         except (TypeError, ValueError):
             return 0.0
+    # currentPx absent (None) is different from currentPx = 0 (long
+    # side settled worthless): keep them distinct so settlement can
+    # book a real 0 instead of falling through to unverified.
+    raw_current = (bbo.get("currentPx") or {}).get("value")
+    try:
+        current_px = float(raw_current) if raw_current is not None else None
+    except (TypeError, ValueError):
+        current_px = None
     return {
         "long_ask": px(bbo, "longQuote") or px(bbo, "bestAsk"),
         "short_ask": px(bbo, "shortQuote"),
         "long_bid": px(bbo, "bestBid"),
         "state": bbo.get("state"),
-        "current_px": float((bbo.get("currentPx") or {}).get("value") or 0),
+        "current_px": current_px,
     }
 
 
@@ -1085,7 +1136,15 @@ def run_pass():
                         "holding slot")
                     still_open.add(slug)
                     continue
-                exit_px = min(1.0, max(0.0, paper_bid(q, side)))
+                held_bid = paper_bid(q, side)
+                if held_bid is None:
+                    # Book looks live on one side but the held side
+                    # has no usable quote: hold the slot, book nothing.
+                    log(f"  {slug} resolved; no usable quote for held "
+                        "side, holding slot")
+                    still_open.add(slug)
+                    continue
+                exit_px = min(1.0, max(0.0, held_bid))
                 pnl = round((exit_px - entry) * qty, 4)
                 state["realized"] = round(state["realized"] + pnl, 4)
                 state["live_history"].append({"market": slug,
@@ -1269,6 +1328,7 @@ def run_pass():
                 state["paper_positions"].append({
                     "market": meta["market_slug"], "game": gid, "side": dog,
                     "team": desc, "entry": round(ask, 4), "qty": qty,
+                    "entry_fee": taker_fee(ask, qty, cfg),
                     "tp": tp, "sl": sl, "opened": now_et_str(),
                     "mode": mode, "last_bid": round(ask, 4)})
                 state["bets"] += 1

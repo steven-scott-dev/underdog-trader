@@ -568,7 +568,127 @@ class TestPaperSettlement(unittest.TestCase):
             "currentPx": {"value": "0.80"}})
         h = state["paper_history"][0]
         self.assertEqual(h["reason"], "settled")
-        self.assertEqual(h["pnl"], 1.1)  # (0.80 - 0.25) * 2.0
+        # gross (0.80 - 0.25) * 2.0 = 1.1, net of exit taker fee
+        # 0.11 * 0.80 * 0.20 * 2.0 = 0.0352 (no entry_fee recorded)
+        self.assertEqual(h["gross_pnl"], 1.1)
+        self.assertEqual(h["exit_fee"], 0.0352)
+        self.assertEqual(h["pnl"], 1.0648)
+
+
+class TestPaperSideAndBookFixes(unittest.TestCase):
+    """2026-12-12 fixes: side-adjusted settlement, empty-book guard,
+    taker-fee deduction. Regression tests for the fake +$38 paper
+    profit (CLV analysis 2026-12-12)."""
+
+    def _run_paper(self, pos, bbo):
+        client = FakeClient()
+        client.markets.bbo_map[pos["market"]] = bbo
+        state = {"paper_positions": [pos], "paper_history": [],
+                 "realized": 0.0}
+        actions = []
+        core.manage_paper_positions(client, core.DEFAULT_CONFIG, state,
+                                    actions)
+        return state, actions
+
+    def _pos(self, side, entry=0.10, qty=2.5, tp=0.99, sl=0.04):
+        return {"market": "m1", "team": "Bruins", "side": side,
+                "entry": entry, "qty": qty, "tp": tp, "sl": sl,
+                "opened": "x", "mode": "bounce", "last_bid": entry}
+
+    def test_short_settled_long_won_is_a_loss_not_a_win(self):
+        # The Bruins case: held short, long won, currentPx = 0.99.
+        # Pre-fix this booked exit 0.99 / +$2.225. Fixed: exit 0.01.
+        state, _ = self._run_paper(self._pos("short"), {
+            "state": "MARKET_STATE_CLOSED",
+            "currentPx": {"value": "0.99"}})
+        h = state["paper_history"][0]
+        self.assertEqual(h["reason"], "settled")
+        self.assertEqual(h["exit"], 0.01)
+        self.assertLess(h["pnl"], 0)
+        # gross (0.01 - 0.10) * 2.5 = -0.225, minus exit fee
+        self.assertEqual(h["gross_pnl"], -0.225)
+
+    def test_short_settled_short_won_is_a_win(self):
+        state, _ = self._run_paper(self._pos("short"), {
+            "state": "MARKET_STATE_CLOSED",
+            "currentPx": {"value": "0.01"}})
+        h = state["paper_history"][0]
+        self.assertEqual(h["exit"], 0.99)
+        self.assertGreater(h["pnl"], 0)
+
+    def test_short_settled_current_px_zero_books_full_win(self):
+        # currentPx present as exactly 0 = long settled worthless.
+        state, _ = self._run_paper(self._pos("short"), {
+            "state": "MARKET_STATE_CLOSED",
+            "currentPx": {"value": "0"}})
+        h = state["paper_history"][0]
+        self.assertEqual(h["reason"], "settled")
+        self.assertEqual(h["exit"], 1.0)
+
+    def test_long_settled_current_px_zero_books_full_loss(self):
+        state, _ = self._run_paper(self._pos("long"), {
+            "state": "MARKET_STATE_CLOSED",
+            "currentPx": {"value": "0"}})
+        h = state["paper_history"][0]
+        self.assertEqual(h["exit"], 0.0)
+        self.assertLess(h["pnl"], 0)
+
+    def test_empty_book_open_market_no_fake_take_profit(self):
+        # Game over, book empty, market still OPEN, long_ask reads 0.
+        # Pre-fix: synthetic short bid = 1.0 -> take-profit at 0.99.
+        state, _ = self._run_paper(self._pos("short"), {
+            "state": "MARKET_STATE_OPEN"})
+        self.assertEqual(len(state["paper_positions"]), 1)  # held
+        self.assertEqual(state["paper_history"], [])
+        self.assertEqual(state["realized"], 0.0)
+
+    def test_empty_book_open_market_no_stop_loss_at_zero(self):
+        state, _ = self._run_paper(self._pos("long"), {
+            "state": "MARKET_STATE_OPEN"})
+        self.assertEqual(len(state["paper_positions"]), 1)
+        self.assertEqual(state["paper_history"], [])
+
+    def test_paper_bid_none_on_empty_or_degenerate_book(self):
+        self.assertIsNone(core.paper_bid(
+            {"long_bid": 0, "long_ask": 0}, "long"))
+        self.assertIsNone(core.paper_bid(
+            {"long_bid": 0, "long_ask": 0}, "short"))
+        self.assertIsNone(core.paper_bid(
+            {"long_bid": 0.5, "long_ask": 1.0}, "short"))
+        self.assertAlmostEqual(core.paper_bid(
+            {"long_bid": 0.5, "long_ask": 0.6}, "short"), 0.4)
+        self.assertEqual(core.paper_bid(
+            {"long_bid": 0.5, "long_ask": 0.6}, "long"), 0.5)
+
+    def test_real_take_profit_still_triggers(self):
+        # Genuine quote: long_ask 0.05 -> short bid 0.95 >= tp 0.90.
+        state, _ = self._run_paper(self._pos("short", tp=0.90), {
+            "state": "MARKET_STATE_OPEN",
+            "longQuote": {"value": "0.05"},
+            "bestBid": {"value": "0.03"}})
+        h = state["paper_history"][0]
+        self.assertEqual(h["reason"], "take-profit")
+        self.assertEqual(h["exit"], 0.90)
+
+    def test_taker_fee_formula(self):
+        cfg = core.DEFAULT_CONFIG
+        self.assertEqual(core.taker_fee(0.10, 2.5, cfg), 0.0248)
+        self.assertEqual(core.taker_fee(0.50, 1.0, cfg), 0.0275)
+        self.assertEqual(core.taker_fee(0.99, 1.0, cfg), 0.0011)
+        self.assertEqual(core.taker_fee(0.0, 1.0, cfg), 0.0)
+
+    def test_close_pnl_net_of_entry_and_exit_fees(self):
+        pos = self._pos("long", entry=0.25, qty=2.0, tp=0.62, sl=0.10)
+        pos["entry_fee"] = core.taker_fee(0.25, 2.0,
+                                          core.DEFAULT_CONFIG)
+        state, _ = self._run_paper(pos, {
+            "state": "MARKET_STATE_CLOSED",
+            "currentPx": {"value": "0.80"}})
+        h = state["paper_history"][0]
+        # gross 1.1 - entry fee 0.0413 - exit fee 0.0352
+        self.assertEqual(h["entry_fee"], 0.0413)
+        self.assertEqual(h["pnl"], round(1.1 - 0.0413 - 0.0352, 4))
+        self.assertEqual(state["realized"], h["pnl"])
 
 
 # ---------------------------------------------------------------- Fix C
